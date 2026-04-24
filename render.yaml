@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: quizflow
+    env: docker
+    region: oregon
+    branch: main
+    dockerfilePath: Dockerfile
+    autoDeploy: true
+    instanceType: starter
+    envVars:
+      - key: PORT
+        value: "5007"
+      - key: FLASK_ENV
+        value: "production"
+      - key: GUNICORN_WORKERS
+        value: "4"
+      - key: GUNICORN_THREADS
+        value: "4"
+    healthCheckPath: /health

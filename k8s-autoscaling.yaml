@@ -1,0 +1,169 @@
+# =============================================================
+#  QuizFlow – Kubernetes Auto-Scaling Manifests
+#  Deploy:  kubectl apply -f k8s-autoscaling.yaml
+# =============================================================
+
+# ── ConfigMap ─────────────────────────────────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: quizflow-config
+  labels: { app: quizflow }
+data:
+  FLASK_ENV: "production"
+  PORT: "5000"
+  GUNICORN_WORKERS: "4"
+  GUNICORN_THREADS: "4"
+  GUNICORN_TIMEOUT: "60"
+
+---
+# ── Deployment ────────────────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: quizflow
+  labels: { app: quizflow }
+spec:
+  replicas: 2                         # HPA will adjust this automatically
+  selector:
+    matchLabels: { app: quizflow }
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0               # Zero-downtime deploys
+  template:
+    metadata:
+      labels: { app: quizflow }
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "5007"
+        prometheus.io/path: "/metrics"
+    spec:
+      topologySpreadConstraints:      # Spread pods across nodes
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels: { app: quizflow }
+      containers:
+        - name: quizflow
+          image: your-registry/quizflow:2.0.0  # ← replace with your image
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 5007
+          envFrom:
+            - configMapRef:
+                name: quizflow-config
+          resources:
+            requests:
+              cpu: "250m"       # 0.25 vCPU guaranteed
+              memory: "256Mi"
+            limits:
+              cpu: "500m"       # 0.5 vCPU max (HPA uses this for % calc)
+              memory: "512Mi"
+          livenessProbe:
+            httpGet: { path: /health, port: 5007 }
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: { path: /health, port: 5007 }
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          startupProbe:
+            httpGet: { path: /health, port: 5007 }
+            failureThreshold: 12
+            periodSeconds: 5
+
+---
+# ── Service (LoadBalancer) ─────────────────────────────────────
+apiVersion: v1
+kind: Service
+metadata:
+  name: quizflow-svc
+  labels: { app: quizflow }
+spec:
+  type: LoadBalancer       # Use ClusterIP + Ingress if you have an ingress controller
+  selector: { app: quizflow }
+  ports:
+    - name: http
+      port: 80
+      targetPort: 5007
+
+---
+# ── Horizontal Pod Autoscaler ──────────────────────────────────
+# Requires metrics-server:
+#   kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: quizflow-hpa
+  labels: { app: quizflow }
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: quizflow
+  minReplicas: 2            # Always keep at least 2 for HA
+  maxReplicas: 12           # Cap at 12 pods during traffic spikes
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 60    # Scale up when CPU > 60%
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 70    # Scale up when memory > 70%
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 30      # React quickly to spikes
+      policies:
+        - type: Pods
+          value: 3
+          periodSeconds: 30               # Add up to 3 pods per 30s
+        - type: Percent
+          value: 100
+          periodSeconds: 30               # Or double the pod count
+      selectPolicy: Max
+    scaleDown:
+      stabilizationWindowSeconds: 300     # Wait 5 min before shrinking
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 60               # Remove 1 pod per minute max
+
+---
+# ── Pod Disruption Budget ──────────────────────────────────────
+# Guarantees 1 pod stays alive during node maintenance
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: quizflow-pdb
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: { app: quizflow }
+
+---
+# ── (Optional) Vertical Pod Autoscaler ────────────────────────
+# Automatically tunes CPU/memory requests over time.
+# Requires VPA to be installed in your cluster first.
+# Install: https://github.com/kubernetes/autoscaler/tree/master/vertical-pod-autoscaler
+#
+# apiVersion: autoscaling.k8s.io/v1
+# kind: VerticalPodAutoscaler
+# metadata:
+#   name: quizflow-vpa
+# spec:
+#   targetRef:
+#     apiVersion: apps/v1
+#     kind: Deployment
+#     name: quizflow
+#   updatePolicy:
+#     updateMode: "Auto"         # Auto-restart pods with right-sized resources
